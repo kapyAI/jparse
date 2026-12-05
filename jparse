@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""jparse — JSON from stdin or files that never dies on a bad response.
+
+Ad-hoc API probes fail constantly in shell pipelines:
+`curl ... | python3 -c "json.load(sys.stdin)"` raises JSONDecodeError and burns the
+whole terminal call when the response is empty (timeout, rate limit) or an HTML
+error page. Use jparse instead — it parses when it can, and when it can't it shows
+the raw head so the retry is diagnostic in the same breath:
+
+    curl -sS -m 40 URL | jparse                 # pretty JSON, or NOT-JSON + raw head
+    jparse file.json [more.json]                # same for saved files
+    curl -sS URL | jparse | jq .paths | head    # chain field extraction after it
+
+Mixed input (valid JSON + trailing junk, e.g. grep headers or echo === markers in a
+chain) parses the FIRST container document and prints a TRAILING note — json.load
+dies on it with "Extra data". A bare scalar
+head (7, true, null) is treated as junk, not a document.
+
+Exit 0 on parse failure (the diagnosis IS the output); exit 1 only for missing files.
+"""
+import json
+import sys
+
+
+def emit(raw, src):
+    try:
+        print(json.dumps(json.loads(raw), indent=1, ensure_ascii=False))
+        return True
+    except ValueError as e:
+        # "Extra data" = valid JSON followed by junk (grep headers, echo === markers,
+        # concatenated documents) - the classic mixed-input probe failure. Parse the
+        # FIRST document anyway so the probe still gets its answer in the same
+        # round-trip.
+        try:
+            obj, end = json.JSONDecoder().raw_decode(raw.lstrip())
+            # a bare scalar (7, true, null) at the head of mixed input is junk, not the
+            # document - accepting it would print "7" and hide the real payload below.
+            # Containers only.
+            if not isinstance(obj, (dict, list)):
+                raise ValueError("scalar head %r" % (obj,))
+            print(json.dumps(obj, indent=1, ensure_ascii=False))
+            print("TRAILING %s: %d chars after first document" % (src, len(raw.lstrip()) - end))
+            return True
+        except (ValueError, IndexError):
+            print("NOT-JSON %s: %s" % (src, e))
+            print("HEAD %r" % raw[:300])
+            return False
+
+
+if len(sys.argv) == 1:
+    emit(sys.stdin.read(), "stdin")
+else:
+    rc = 0
+    for p in sys.argv[1:]:
+        try:
+            with open(p) as fh:
+                emit(fh.read(), p)
+        except OSError as e:
+            print("MISSING %s: %s" % (p, e))
+            rc = 1
+    sys.exit(rc)
